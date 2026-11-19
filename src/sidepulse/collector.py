@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 import time
@@ -207,7 +208,7 @@ class AgentMonitor:
         self._suppressed_codex_sessions = {
             record.session_id
             for record in records
-            if record.session_id and is_codex_composer_prediction(record)
+            if record.session_id and is_codex_internal_session_prompt(record)
         }
 
         for record in records:
@@ -422,7 +423,7 @@ class LiveAgentMonitor:
             if record.provider == "codex" and record.session_id:
                 if record.session_id in self._suppressed_codex_sessions:
                     return
-                if is_codex_composer_prediction(record):
+                if is_codex_internal_session_prompt(record):
                     self._suppressed_codex_sessions.add(record.session_id)
                     if self._discard_suppressed_statuses():
                         self.write_latest_state()
@@ -1574,24 +1575,39 @@ def should_ignore_status_transition(
     )
 
 
-def is_codex_composer_prediction(record: HookEvent) -> bool:
+def is_codex_internal_session_prompt(record: HookEvent) -> bool:
+    """Identify generated Codex sessions whose later tool hooks may carry no prompt."""
+    if record.provider != "codex" or record.event_name != "UserPromptSubmit":
+        return False
     prompt = record.raw.get("prompt")
+    if not isinstance(prompt, str) or record.raw.get("transcript_path") is not None:
+        return False
+    header = prompt.partition("\n")[0]
+    if header == (
+        "This is an app-generated request for a suggested next user message. "
+        "The user did not write this message."
+    ):
+        return True
+
+    # A user can also open a chat in a memory directory. Require the generated
+    # header, an explicitly null transcript path, and the exact profile directory.
+    if not record.session_id or not record.cwd or "transcript_path" not in record.raw:
+        return False
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    cwd = Path(record.cwd)
     return (
-        record.provider == "codex"
-        and record.event_name == "UserPromptSubmit"
-        and record.raw.get("transcript_path") is None
-        and isinstance(prompt, str)
-        and prompt.partition("\n")[0] == (
-            "This is an app-generated request for a suggested next user message. "
-            "The user did not write this message."
-        )
+        cwd == codex_home / "memories"
+        and header == "## Memory Writing Agent: Phase 2 (Consolidation)"
+    ) or (
+        cwd == codex_home / "memories_v2"
+        and header.startswith("Consolidate the supplied rollout summaries into `memory_summary.md`")
     )
 
 
 def should_ignore_record(record: HookEvent, metadata: StatusMetadata) -> bool:
     if record.provider != "codex":
         return False
-    if is_codex_composer_prediction(record):
+    if is_codex_internal_session_prompt(record):
         return True
 
     raw = record.raw

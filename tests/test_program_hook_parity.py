@@ -143,29 +143,40 @@ def test_internal_codex_session_stays_suppressed_across_sparse_hooks(runtime):
         assert actual.statuses == expected.statuses == ()
 
 
-def test_codex_composer_prediction_is_cleared_and_stays_hidden(runtime, tmp_path):
-    prompt = (
-        "This is an app-generated request for a suggested next user message. "
-        "The user did not write this message.\n\nGenerate a follow-up suggestion."
-    )
-    prediction_id = 'prediction-session'
+MEMORY_PROMPTS = [
+    ('memories', '## Memory Writing Agent: Phase 2 (Consolidation)\n\nSynthetic input.'),
+    ('memories_v2', 'Consolidate the supplied rollout summaries into `memory_summary.md` for this workspace.\n\nSynthetic input.'),
+]
+
+
+@pytest.mark.parametrize(('workspace', 'prompt'), [
+    ('project', 'This is an app-generated request for a suggested next user message. '
+                'The user did not write this message.\n\nGenerate a follow-up suggestion.'),
+    *MEMORY_PROMPTS,
+])
+def test_internal_codex_worker_is_cleared_and_stays_hidden(runtime, tmp_path, monkeypatch, workspace, prompt):
+    codex_home = tmp_path / '.codex'
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+    cwd = str(codex_home / workspace)
+    worker_id = 'internal-worker'
     real_id = 'ordinary-fork'
     now = datetime.now(timezone.utc).isoformat()
     events = [
         {'hook_event_name': 'SessionStart', 'source': 'fork',
          'session_id': real_id, 'transcript_path': '/tmp/ordinary-fork.jsonl'},
-        {'hook_event_name': 'UserPromptSubmit', 'prompt': prompt,
+        {'hook_event_name': 'UserPromptSubmit', 'prompt': prompt, 'cwd': cwd,
          'session_id': real_id, 'transcript_path': '/tmp/ordinary-fork.jsonl'},
-        {'hook_event_name': 'SessionStart', 'source': 'fork',
-         'session_id': prediction_id, 'transcript_path': None},
-        {'hook_event_name': 'UserPromptSubmit', 'prompt': prompt,
-         'session_id': prediction_id, 'transcript_path': None},
-        {'hook_event_name': 'Interrupt', 'session_id': prediction_id, 'transcript_path': None},
+        {'hook_event_name': 'SessionStart', 'source': 'fork' if workspace == 'project' else 'startup', 'cwd': cwd,
+         'session_id': worker_id, 'transcript_path': None},
+        {'hook_event_name': 'UserPromptSubmit', 'prompt': prompt, 'cwd': cwd,
+         'session_id': worker_id, 'transcript_path': None},
+        {'hook_event_name': 'PostToolUse', 'session_id': worker_id},
+        {'hook_event_name': 'Interrupt', 'session_id': worker_id, 'transcript_path': None},
     ]
     latest = tmp_path / 'latest.json'
     cached = LiveAgentMonitor(latest_state_path=latest)
     cached.ingest_record(parse_log_line('codex', json.dumps({**events[2], 'logged_at': now})))
-    assert prediction_id in latest.read_text()
+    assert worker_id in latest.read_text()
 
     for index, event in enumerate(events):
         fields = dict(event)
@@ -183,7 +194,22 @@ def test_codex_composer_prediction_is_cleared_and_stays_hidden(runtime, tmp_path
     recovered.ingest_record(parse_log_line('codex', json.dumps(events[-1])))
     for snapshot in (replayed, recovered.snapshot()):
         assert {row.session_id for row in snapshot.statuses + snapshot.stale_statuses} == {real_id}
-    assert prediction_id not in latest.read_text()
+    assert worker_id not in latest.read_text()
+
+
+@pytest.mark.parametrize(('workspace', 'prompt'), MEMORY_PROMPTS)
+def test_ordinary_codex_memory_work_remains_visible(runtime, tmp_path, monkeypatch, workspace, prompt):
+    codex_home = tmp_path / '.codex'
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+    memory_dir = str(codex_home / workspace)
+    for fields in [
+        {'cwd': memory_dir, 'prompt': 'Review the notes.', 'transcript_path': None},
+        {'cwd': memory_dir, 'prompt': prompt},  # Older hooks may omit transcript_path.
+        {'cwd': str(tmp_path / 'project' / workspace), 'prompt': prompt, 'transcript_path': None},
+    ]:
+        for snapshot in emit(runtime, 'UserPromptSubmit', 'codex', **fields):
+            assert snapshot.aggregate.mode == AgentMode.WORKING
+            assert [row.session_id for row in snapshot.statuses] == ['session-12345678']
 
 
 @pytest.mark.parametrize('failure', [None, 'adapter', 'persistence'])
