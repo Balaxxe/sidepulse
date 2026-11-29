@@ -137,6 +137,34 @@ def test_notifications_survive_migration_without_reviving_completed_work(runtime
     assert store.pending_events('phone') == events
 
 
+def test_claude_idle_auto_compaction_does_not_restart_work(runtime):
+    store, _, _ = runtime
+    emit(runtime, 'Stop')
+    emit(runtime, 'Notification', notification_type='idle_prompt', message='Claude is waiting for your input')
+    for event, fields in [
+        ('PreCompact', {'trigger': 'auto'}),
+        ('SubagentStop', {'agent_id': 'summary-agent'}),
+        ('SessionStart', {'source': 'compact'}),
+        ('PostCompact', {'trigger': 'auto'}),
+    ]:
+        actual, legacy = emit(runtime, event, **fields)
+        for snapshot in (actual, legacy):
+            assert snapshot.aggregate.mode in {AgentMode.COMPLETED, AgentMode.IDLE_READY}
+    assert store.statuses()[0].event_name == 'SessionStart'
+    actual, legacy = emit(runtime, 'UserPromptSubmit', prompt='Continue')
+    assert actual.aggregate.mode == legacy.aggregate.mode == AgentMode.WORKING
+
+
+def test_claude_compaction_hooks_preserve_active_status(runtime):
+    store, _, _ = runtime
+    emit(runtime, 'PreToolUse', tool_name='Bash')
+    events = store.pending_events('phone')
+    for event in ('PreCompact', 'PostCompact'):
+        actual, legacy = emit(runtime, event, trigger='manual')
+        assert actual.aggregate.mode == legacy.aggregate.mode == AgentMode.TOOL_RUNNING
+    assert store.pending_events('phone') == events
+
+
 def test_internal_codex_session_stays_suppressed_across_sparse_hooks(runtime):
     for event, fields in [('UserPromptSubmit', {'prompt': 'Generate 0 to 3 hyperpersonalized suggestions'}), ('PreToolUse', {'tool_name': 'shell'}), ('Stop', {})]:
         actual, expected = emit(runtime, event, provider='codex', **fields)
@@ -306,7 +334,7 @@ def test_relay_forwards_explicit_state_independent_of_hook_visibility(runtime):
     assert monitor.snapshot().aggregate.mode == AgentMode.WORKING
     config = SimpleNamespace(server='https://example.com', receiver_channel=None, outbound_channel=None)
     phone = SimpleNamespace(status_protocol=2, link_id='phone', platform='android', server=config.server, token='test')
-    with patch('sidepulse.relay.load_relay_config', return_value=config), patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(idle_timeout_seconds=10)), patch('sidepulse.links.load_phone_links', return_value=[phone]), patch('sidepulse.program_transport.publish_update') as send:
+    with patch('sidepulse.relay.load_relay_config', return_value=config), patch('sidepulse.settings.load_settings', return_value=AgentMonitorSettings(session_timeout_seconds=10)), patch('sidepulse.links.load_phone_links', return_value=[phone]), patch('sidepulse.program_transport.publish_update') as send:
         relay = ProgramRelay(store)
         relay.sync()
         assert send.call_count == 0 # Enabling forwarding never replays the earlier hook.

@@ -186,6 +186,25 @@ def test_cleared_session_cannot_resurrect_old_parent_approval(runtime):
     assert monitor.snapshot().aggregate.mode == AgentMode.COMPLETED
 
 
+def test_reused_herdr_pane_does_not_inherit_previous_child_approval(runtime, monkeypatch):
+    from sidepulse import herdr
+
+    store, monitor = runtime
+    pane = herdr.terminal_scope(herdr.server_prefix('/tmp/herdr.sock'), 'terminal-1')
+    monkeypatch.setattr(herdr, 'current_pane_scope', lambda: pane)
+    store.submit(report('PermissionRequest', agent_id='old-child', tool_name='Bash'))
+    assert monitor.snapshot().aggregate.mode == AgentMode.WAITING_FOR_INPUT
+
+    store.submit(report('UserPromptSubmit', session_id='next-session'))
+    row, = monitor.snapshot().statuses
+    assert (row.session_id, row.mode) == ('next-session', AgentMode.WORKING)
+    store.submit(report('PermissionRequest', session_id='next-session', agent_id='new-child', tool_name='Bash'))
+    assert monitor.snapshot().aggregate.mode == AgentMode.WAITING_FOR_INPUT
+    store.submit(report('SubagentStop', session_id='next-session', agent_id='new-child'))
+    row, = monitor.snapshot().statuses
+    assert (row.session_id, row.mode) == ('next-session', AgentMode.COMPLETED)
+
+
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
 def test_subagent_stop_question_still_waits(runtime, provider):
     store, monitor = runtime

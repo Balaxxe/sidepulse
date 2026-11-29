@@ -22,6 +22,7 @@ import re
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,7 +86,7 @@ from sidepulse.collector import MonitorSnapshot, SourceSpec  # noqa: E402
 from sidepulse.models import AgentMode, AgentStatus, AggregateStatus  # noqa: E402
 from sidepulse.providers import HOOK_PROVIDERS  # noqa: E402
 from sidepulse.session_actions import IdeOpenTarget  # noqa: E402
-from sidepulse.settings import AgentMonitorSettings  # noqa: E402
+from sidepulse.settings import AgentMonitorSettings, save_settings  # noqa: E402
 
 
 # A selector literal: camelCase identifier ending in a single colon.
@@ -123,6 +124,51 @@ def make_status(
         origin=origin,
         stale=stale,
     )
+
+
+def test_antigravity_desktop_primary_action_opens_the_clicked_conversation():
+    status = make_status(provider="antigravity", origin="Antigravity App")
+    controller = sb.StatusBarController.alloc().init()
+    controller.settings = AgentMonitorSettings()
+    sender = sb.build_session_menu_item(status, datetime.now(timezone.utc), controller)
+    assert sender.action() == "openSessionPrimary:"
+    with patch.object(sb, "antigravity_access_missing", return_value=False), \
+         patch.object(sb, "confirm_antigravity_access") as offer, \
+         patch.object(controller.antigravity_open_queue, "submit") as submit:
+        controller.openSessionPrimary_(sender)
+    offer.assert_not_called()
+    submit.assert_called_once_with(controller.open_antigravity_conversation, status.session_id, False)
+    assert sb.default_session_open_target(replace(status, origin="Antigravity CLI"))[0] == "terminal"
+    assert sb.default_session_open_target(replace(status, session_id=None)) is None
+
+
+def test_antigravity_permission_choice_is_remembered_for_both_answers(tmp_path):
+    status = make_status(provider="antigravity", origin="Antigravity App")
+    for review in (False, True):
+        path = tmp_path / str(review) / "settings.json"
+        controller = sb.StatusBarController.alloc().init()
+        controller.settings = sb.load_settings(path)
+        with patch.object(sb, "antigravity_access_missing", return_value=True) as check, \
+             patch.object(sb, "confirm_antigravity_access", return_value=review) as offer, \
+             patch.object(sb, "save_settings", side_effect=lambda s: save_settings(s, path)), \
+             patch.object(controller.antigravity_open_queue, "submit") as submit:
+            controller.open_session(status, None, remember=False)
+            assert submit.call_args.args[1:] == (status.session_id, review)
+            controller.settings = sb.load_settings(path)
+            controller.open_session(status, None, remember=False)
+            assert submit.call_args.args[1:] == (status.session_id, False)
+        check.assert_called_once()
+        offer.assert_called_once()
+
+
+def test_antigravity_opens_the_app_for_both_choices():
+    controller = sb.StatusBarController.alloc().init()
+    for review, action in ((False, "select"), (True, "request-and-select")):
+        with patch.object(sb.subprocess, "run") as run, \
+             patch.object(sb, "run_antigravity_helper", return_value="") as helper:
+            controller.open_antigravity_conversation("example-chat", review)
+        assert run.call_args.args[0] == ["/usr/bin/open", "-b", "com.google.antigravity"]
+        helper.assert_called_once_with(action, "example-chat")
 
 
 def make_snapshot(statuses=(), stale_statuses=()) -> MonitorSnapshot:
@@ -273,8 +319,7 @@ class AdvancedAutosaveTests(StatusBarTestCase):
         )
         self.tabs.selectTabViewItemWithIdentifier_("behavior")
         for key, value in (
-            ("recent_session_retention_hours", "48"),
-            ("idle_timeout_minutes", "60"),
+            ("session_timeout_minutes", "60"),
             ("sleep_prevention_min_battery_percent", "20"),
         ):
             self.target.settings_fields[key].setStringValue_(value)
@@ -297,29 +342,80 @@ class AdvancedAutosaveTests(StatusBarTestCase):
 
     def test_leaving_each_numeric_field_saves_without_a_button(self):
         for key, value, attribute, expected in (
-            ("recent_session_retention_hours", "24", "recent_session_retention_seconds", 86400),
-            ("idle_timeout_minutes", "15", "idle_timeout_seconds", 900),
+            ("session_timeout_minutes", "15", "session_timeout_seconds", 900),
             ("sleep_prevention_min_battery_percent", "30", "sleep_prevention_min_battery_percent", 30),
         ):
             self.edit(key, value)
             self.window.makeFirstResponder_(None)
             self.assertEqual(getattr(self.saved[-1], attribute), expected)
-        self.assertEqual(len(self.saved), 3)
+        self.assertEqual(len(self.saved), 2)
+
+    def test_hide_sessions_on_exit_is_off_by_default_and_saves(self):
+        checkbox = self.target.settings_buttons["hide_sessions_on_exit"]
+        self.assertFalse(sb.AgentMonitorSettings().hide_sessions_on_exit)
+        self.assertEqual(checkbox.state(), sb.NSOffState)
+        checkbox.performClick_(None)
+        self.assertTrue(self.saved[-1].hide_sessions_on_exit)
+        checkbox.performClick_(None)
+        self.assertFalse(self.saved[-1].hide_sessions_on_exit)
+
+    def test_dark_hours_tab_saves_times_start_days_and_alerts(self):
+        self.tabs.selectTabViewItemWithIdentifier_("dark_hours")
+        controls = self.target.settings_fields["dark_hours"]
+        self.assertFalse(sb.checkbox_is_on(controls["enabled"]))
+        self.assertEqual(sb.dark_hours_picker_minute(controls["end"]), 390)
+        self.assertTrue(all(sb.checkbox_is_on(day) for day in controls["weekdays"]))
+        controls["enabled"].performClick_(None)
+        picker = controls["start"]
+        picker.setDateValue_(sb.NSDate.dateWithTimeIntervalSince1970_(23 * 3600))
+        picker.sendAction_to_(picker.action(), picker.target())
+        controls["weekdays"][0].performClick_(None)
+        controls["allow_error"].performClick_(None)
+        self.assertEqual(self.saved[-1].dark_hours, sb.DarkHours(
+            enabled=True, start_minute=1380, weekdays=tuple(range(1, 7)), allow_error=True,
+        ))
+
+    def test_menu_hides_exits_only_when_enabled(self):
+        from sidepulse.program_adapter import hook_report
+        from sidepulse.program_presentation import ProgramMonitor
+        from sidepulse.program_status import ProgramState, SESSION_CLOSED_EVENT
+
+        state = ProgramState(publisher="exit-check")
+        for provider, event, session in (
+            ("claude", "SessionEnd", "claude-exited"),
+            ("junie", "SessionEnd", "junie-exited"),
+            ("claude", "Stop", "turn-finished"),
+        ):
+            state.submit(hook_report(provider, {"session_id": session, "hook_event_name": event}))
+        session = "herdr-closed"
+        working = hook_report("claude", {"session_id": session, "hook_event_name": "UserPromptSubmit"})
+        state.submit(working)
+        state.submit({"v": 1, "type": "program_status", "scope": working["scope"],
+                      "status": {"state": "clear"}, "context": {"event_name": SESSION_CLOSED_EVENT}})
+
+        snapshot = ProgramMonitor(state).snapshot()
+        default = sb.AgentMonitorSettings()
+        assert {row.session_id for row in sb.recent_statuses(snapshot, default)} == {
+            "claude-exited", "junie-exited", "turn-finished", "herdr-closed",
+        }
+        assert [row.session_id for row in sb.recent_statuses(
+            snapshot, default.with_hide_sessions_on_exit(True),
+        )] == ["turn-finished"]
 
     def test_switching_tabs_commits_the_active_field(self):
-        self.edit("idle_timeout_minutes", "10")
+        self.edit("session_timeout_minutes", "10")
         self.tabs.selectTabViewItemWithIdentifier_("agents")
-        self.assertEqual(self.saved[-1].idle_timeout_seconds, 600)
+        self.assertEqual(self.saved[-1].session_timeout_seconds, 600)
 
     def test_closing_window_commits_the_active_field(self):
-        self.edit("idle_timeout_minutes", "5")
+        self.edit("session_timeout_minutes", "5")
         self.assertTrue(self.target.windowShouldClose_(self.window))
-        self.assertEqual(self.saved[-1].idle_timeout_seconds, 300)
+        self.assertEqual(self.saved[-1].session_timeout_seconds, 300)
 
     def test_invalid_input_keeps_last_saved_setting(self):
         original = self.target.settings
         for value in ("oops", "nan", "inf"):
-            self.edit("idle_timeout_minutes", value)
+            self.edit("session_timeout_minutes", value)
             self.window.makeFirstResponder_(None)
             self.assertEqual(self.target.settings, original)
         self.assertEqual(self.saved, [])
@@ -606,6 +702,19 @@ class MenuBuildTests(StatusBarTestCase):
         self.assertNotIn("No recent sessions", titles)
         self.assert_menu_is_wired(menu)
 
+    def test_remote_herdr_rows_are_visible_when_local_agent_list_is_full(self):
+        locals = [make_status(agent_id=f"local-{i}") for i in range(15)]
+        remote = make_status(agent_id="remote", origin="Herdr · Workbox · Disconnected",
+                             display_name="Remote project", mode=AgentMode.IDLE_READY)
+        snapshot = make_snapshot(statuses=[*locals, remote])
+        menu = sb.build_menu(snapshot, sb.STATE_WORKING, self.controller)
+        self.assertIn("Remote Herdr", [item.title() for item in menu.itemArray()])
+        item, = [item for item in menu.itemArray()
+                 if isinstance(item.representedObject(), AgentStatus) and item.representedObject() == remote]
+        self.assertIn("Workbox · Disconnected", item.title())
+        self.assertIsNone(item.action())
+        self.assertEqual(len(sb.recent_statuses(snapshot)), 10)
+
     def test_menu_builds_for_every_agent_mode(self):
         for mode in AgentMode:
             with self.subTest(mode=mode.value):
@@ -631,6 +740,28 @@ class MenuBuildTests(StatusBarTestCase):
         )
         menu = sb.build_menu(snapshot, sb.STATE_WORKING, self.controller)
         self.assert_menu_is_wired(menu)
+
+    def test_t3_session_title_keeps_its_colon_without_a_project(self):
+        status = make_status(
+            provider="codex", display_name="Fix: welcome screen", cwd=None, origin="Codex in T3 Code",
+        )
+        self.assertEqual(sb.native_session_menu_title(status), "Fix: welcome screen")
+
+    def test_pending_question_is_menu_title_and_session_name_returns_when_resolved(self):
+        question = "What would you most like to improve in Cardflow?"
+        status = replace(make_status(
+            provider="codex", display_name="Explain the Project’s Purpose", cwd=None,
+            mode=AgentMode.WAITING_FOR_INPUT,
+        ), message=question)
+        item = sb.build_session_menu_item(status, datetime.now(timezone.utc), self.controller)
+        self.assertEqual(str(item.title()), question)
+        self.assertIn("Explain the Project’s Purpose", str(item.toolTip()))
+        self.assertEqual(item.representedObject(), status)
+        self.assertIn(status.session_id[:8], sb.native_session_menu_title(status, disambiguate=True))
+        self.assertEqual(
+            sb.native_session_menu_title(replace(status, mode=AgentMode.COMPLETED)),
+            "Explain the Project’s Purpose",
+        )
 
     def test_menu_handles_hostile_session_names(self):
         """Session titles come from user directories and must not break layout."""
@@ -770,7 +901,7 @@ class WindowBuildTests(StatusBarTestCase):
         window = sb.build_settings_window(self.controller)
         self.assertIsNotNone(window)
         self.assertTrue(window.title())
-        self.assertEqual(window.contentView().frame().size.height, 560)
+        self.assertEqual(window.contentView().frame().size.height, sb.SETTINGS_AGENTS_WINDOW_HEIGHT)
         self.assertIn("cursor_hook_status", self.controller.settings_fields)
         aligned_fields = (
             "codex_hook_status",
@@ -778,6 +909,10 @@ class WindowBuildTests(StatusBarTestCase):
             "grok_hook_status",
             "cursor_hook_status",
             "junie_hook_status",
+            "opencode_hook_status",
+            "herdr_hook_status",
+            "t3code_status",
+            "t3code_session_opener",
             "codex_session_opener",
             "claude_session_opener",
             "grok_session_opener",
@@ -791,6 +926,42 @@ class WindowBuildTests(StatusBarTestCase):
             {130.0},
         )
         self.assert_controls_are_wired(window)
+
+    def test_t3_monitoring_status_uses_the_service_on_all_setup_surfaces(self):
+        sb.build_settings_window(self.controller)
+        sb.build_setup_window(self.controller)
+        self.controller.refresh_t3_monitoring({"t3code": {
+            "log_directory": "/service/t3/logs/provider",
+            "log_directory_exists": True,
+            "files_read": 1,
+            "thread_links_available": True,
+        }})
+        expected = "Enabled · Reading provider logs"
+        self.assertEqual(self.controller.setup_fields["t3code_status"].stringValue(), expected)
+        for field in ("t3code_status", "t3code_diagnostics_status"):
+            self.assertEqual(self.controller.settings_fields[field].stringValue(), expected)
+        field = self.controller.settings_fields["t3code_log_directory"]
+        self.assertEqual(field.toolTip(), "/service/t3/logs/provider")
+        self.assertEqual(self.controller.settings_fields["t3code_links"].stringValue(), "Thread links: available")
+
+    def test_phpstorm_terminal_click_focuses_ide(self):
+        status = make_status(origin="Claude CLI in PhpStorm")
+        with (
+            patch.object(self.controller, "settings", AgentMonitorSettings()),
+            patch("sidepulse.session_actions.installed_app_paths_for_bundle_id", return_value=("/ide",)),
+            patch("sidepulse.session_actions.vscode_url_available", return_value=False),
+            patch.object(sb, "claude_session_terminal") as terminal,
+            patch.object(sb, "open_terminal_command") as resume,
+            patch.object(sb.subprocess, "Popen") as launch,
+        ):
+            menu = sb.build_session_options_menu(status, datetime.now(timezone.utc), self.controller)
+            self.assertEqual(menu.itemWithTitle_("Open in PhpStorm").state(), 1)
+            self.assertIsNone(menu.itemWithTitle_("Open in VS Code"))
+            self.controller.open_session(status, None, remember=False)
+
+        launch.assert_called_once_with(["open", "-b", "com.jetbrains.PhpStorm"])
+        terminal.assert_not_called()
+        resume.assert_not_called()
 
     def test_open_junie_session_in_ide_uses_bundle_identifier_fallback(self):
         status = make_status(provider="junie", cwd="/tmp/junie-project")
@@ -916,6 +1087,24 @@ class WindowBuildTests(StatusBarTestCase):
                 else:
                     focus.assert_not_called()
 
+    def test_open_t3_hosted_claude_prefers_thread_over_running_terminal(self):
+        link = "t3code://threads/environment-id/thread-id"
+        self.controller.settings = self.controller.settings.with_provider_session_open_action(
+            "claude", sb.SESSION_OPEN_APP
+        )
+        for origin in ("Claude in T3 Code", "Custom label"):
+            with (
+                self.subTest(origin=origin),
+                patch.object(sb, "claude_session_terminal") as terminal_lookup,
+                patch.object(sb, "open_url") as open_url,
+            ):
+                status = replace(make_status(provider="claude", origin=origin), t3_link=link)
+                menu = sb.build_session_options_menu(status, datetime.now(timezone.utc), self.controller)
+                self.assertEqual(menu.itemWithTitle_("Open in T3 Code").state(), 1)
+                self.controller.open_session(status, None, remember=False)
+                terminal_lookup.assert_not_called()
+                open_url.assert_called_once_with(link)
+
     def test_open_running_claude_in_ghostty_1_3_requires_a_unique_pane_in_its_project(self):
         status = make_status(provider="claude", origin="Claude Code CLI")
         terminal = sb.AgentTerminal("/dev/ttys029", sb.TERMINAL_APP_GHOSTTY, "/work/project")
@@ -1040,7 +1229,7 @@ class WindowBuildTests(StatusBarTestCase):
         tab_view.selectTabViewItem_(items["agents"])
         self.assertEqual(
             window.contentView().frame().size.height,
-            sb.SETTINGS_WINDOW_HEIGHT,
+            sb.SETTINGS_AGENTS_WINDOW_HEIGHT,
         )
         self.assertEqual(
             window.contentView().frame().size.width,
@@ -1050,6 +1239,8 @@ class WindowBuildTests(StatusBarTestCase):
     def test_setup_window_builds(self):
         window = sb.build_setup_window(self.controller)
         self.assertIsNotNone(window)
+        self.assertIn("herdr", self.controller.setup_buttons)
+        self.assertIn("herdr_status", self.controller.setup_fields)
         self.assert_controls_are_wired(window)
 
     def test_custom_agent_animation_editor_builds(self):
@@ -1260,7 +1451,7 @@ class WindowBuildTests(StatusBarTestCase):
                 str(profile_popup.itemAtIndex_(index).title())
                 for index in range(profile_popup.numberOfItems())
             ],
-            ["Current", "Cyan", "Ember", "Purple"],
+            ["Current", "Cyan", "Ember", "Neon", "Purple"],
         )
         self.assertFalse(
             self.controller.settings_buttons[
@@ -1378,6 +1569,11 @@ class WindowBuildTests(StatusBarTestCase):
                     "Purple Attention",
                     "Purple Complete",
                     "Purple Lid Open",
+                    "Neon Idle",
+                    "Neon Roll",
+                    "Neon Attention",
+                    "Neon Complete",
+                    "Neon Lid Open",
                     "Night Rider",
                     "Lid Open Sweep",
                     "Lid Closed Sweep",
@@ -1434,20 +1630,26 @@ class WindowBuildTests(StatusBarTestCase):
             finally:
                 image.unlockFocus()
 
-    def test_show_settings_window_brings_it_forward_and_starts_previews(self):
-        self.controller.settings_window = None
+    def test_settings_previews_only_animate_on_the_animations_tab(self):
+        controller = sb.StatusBarController.alloc().init()
         with patch.object(sb, 'read_status_history_records') as read_history:
-            self.controller.show_settings_window()
+            controller.show_settings_window()
             read_history.assert_not_called()
-            tabs = self.controller.settings_fields['tabs']
+            tabs = controller.settings_fields['tabs']
+            self.assertIsNone(controller.agent_animation_preview_timer)
+            tabs.selectTabViewItemWithIdentifier_('animations')
+            self.assertIsNotNone(controller.agent_animation_preview_timer)
+            tabs.selectTabViewItemWithIdentifier_('dark_hours')
+            controller.redrawAgentAnimationPreviews_(None)
+            self.assertIsNone(controller.agent_animation_preview_timer)
             tabs.selectTabViewItemWithIdentifier_('history')
             read_history.assert_called_once()
         try:
-            self.assertTrue(self.controller.settings_window.isVisible())
-            self.assertIsNotNone(self.controller.agent_animation_preview_timer)
+            self.assertTrue(controller.settings_window.isVisible())
+            self.assertIsNone(controller.agent_animation_preview_timer)
         finally:
-            self.controller.stop_agent_animation_preview_timer()
-            self.controller.settings_window.orderOut_(None)
+            controller.stop_agent_animation_preview_timer()
+            controller.settings_window.orderOut_(None)
 
 
 class StatusIconAnimationTests(StatusBarTestCase):
@@ -1655,11 +1857,13 @@ class NativeStatusIconRendererTests(StatusBarTestCase):
         self.assertFalse(self.renderer.view.glyph_layer.animationKeys())
         self.assertTrue(self.renderer.view.isHidden())
         self.assertEqual(self.button.image(), static)
-        icon_view = self.renderer.view
-        self.assertEqual(icon_view.superview(), self.button)
+        view = self.renderer.view
+        self.assertEqual(view.superview(), self.button)
+        other_subviews = [child for child in self.button.subviews() if child != view]
         self.renderer.close()
         self.assertIsNone(self.renderer.view)
-        self.assertIsNone(icon_view.superview())
+        self.assertIsNone(view.superview())
+        self.assertEqual(list(self.button.subviews()), other_subviews)
 
 
 
@@ -1673,13 +1877,13 @@ class IconTests(StatusBarTestCase):
                 self.assertIsInstance(sb.session_row_icon_for_status(status), NSImage)
 
     def test_provider_icons_do_not_raise(self):
-        for provider in (*HOOK_PROVIDERS, "opencode", "nonsense"):
+        for provider in (*HOOK_PROVIDERS, "nonsense"):
             with self.subTest(provider=provider):
                 self.assertIsInstance(sb.provider_icon_for_provider(provider), NSImage)
 
     def test_every_provider_has_a_distinct_builtin_icon_without_apps_or_symbols(self):
         rendered = set()
-        providers = (*HOOK_PROVIDERS, "opencode", "custom-agent", "")
+        providers = (*HOOK_PROVIDERS, "custom-agent", "")
         with (
             patch.dict(sb._provider_icon_cache, clear=True),
             patch.object(sb, "app_icon", return_value=None),
@@ -1775,6 +1979,17 @@ class IconTests(StatusBarTestCase):
 
 
 class PureUiLogicTests(unittest.TestCase):
+    def test_project_label_reuses_probes_and_detects_new_repositories(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sb.time, "monotonic") as clock:
+            cwd = str(Path(directory) / "child")
+            clock.return_value = 60
+            self.assertEqual(sb.project_name_from_cwd(cwd), "child")
+            (Path(directory) / ".git").mkdir()
+            with patch.object(Path, "exists", side_effect=AssertionError("repeated filesystem probe")):
+                self.assertEqual(sb.project_name_from_cwd(cwd), "child")
+            clock.return_value += 60
+            self.assertEqual(sb.project_name_from_cwd(cwd), Path(directory).name)
+
     """Label and formatting helpers -- no AppKit objects, fast and exhaustive."""
 
     def test_format_byte_count_is_monotonic_and_labelled(self):
@@ -1863,14 +2078,49 @@ class TrayDaemonOwnershipTests(unittest.TestCase):
             thread.call_args.kwargs['target']()
         restart.assert_called_once_with()
         install.assert_not_called()
-        self.assertFalse(target.daemon_recovery_running)
+        thread.return_value.start.assert_called_once_with()
 
-    def test_quitting_tray_does_not_stop_daemon_behavior(self):
+    def test_quit_prompt_choices(self):
         target = sb.StatusBarController.alloc().init()
-        with patch.object(sb, 'NSApp') as app, patch.object(sb, 'daemon_command') as command:
-            sb.StatusBarController.quit_(target, None)
-        app.terminate_.assert_called_once_with(target)
-        command.assert_not_called()
+        from AppKit import NSAlertThirdButtonReturn
+
+        for choice, should_quit, should_stop in (
+            (sb.NSAlertFirstButtonReturn, True, False),
+            (sb.NSAlertSecondButtonReturn, True, True),
+            (NSAlertThirdButtonReturn, False, False),
+        ):
+            with self.subTest(choice=choice), patch.object(sb, 'NSApp') as app, \
+                 patch.object(sb, 'NSAlert') as alerts, patch.object(sb, 'stop_service') as stop:
+                alert = alerts.alloc.return_value.init.return_value
+                alert.runModal.return_value = choice
+                target.quit_(None)
+                self.assertEqual(
+                    [call.args[0] for call in alert.addButtonWithTitle_.call_args_list],
+                    ['Quit Status Bar Only', 'Stop Service and Quit', 'Cancel'],
+                )
+                self.assertEqual(stop.call_count, int(should_stop))
+                self.assertEqual(app.terminate_.call_count, int(should_quit))
+
+    def test_quit_waits_for_recovery_and_handles_service_stop_failure(self):
+        target = sb.StatusBarController.alloc().init()
+        target.daemon_recovery_thread = Mock()
+        def stop():
+            target.daemon_recovery_thread.join.assert_called_once_with()
+            return False
+
+        for running in (True, False):
+            with self.subTest(running=running), patch.object(sb, 'NSApp') as app, \
+                 patch.object(sb, 'NSAlert') as alerts, patch.object(sb, 'stop_service', side_effect=stop), \
+                 patch.object(sb, 'service_is_running', return_value=running):
+                target.daemon_recovery_thread.reset_mock()
+                alert = alerts.alloc.return_value.init.return_value
+                alert.runModal.return_value = sb.NSAlertSecondButtonReturn
+                target.quit_(None)
+                if running:
+                    app.terminate_.assert_not_called()
+                    self.assertEqual(alert.runModal.call_count, 2)
+                else:
+                    app.terminate_.assert_called_once_with(target)
 
     def test_tray_termination_only_cleans_up_ui_resources(self):
         target = sb.StatusBarController.alloc().init()

@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -46,7 +46,7 @@ def test_status_bar_cpu_budget(tmp_path):
 def measure_status_bar_cpu():
     from AppKit import (
         NSApplication, NSApplicationActivationPolicyAccessory,
-        NSSquareStatusItemLength, NSStatusBar, NSWorkspace,
+        NSSquareStatusItemLength, NSStatusBar,
     )
     from Foundation import NSDate, NSRunLoop, NSTimer
 
@@ -83,19 +83,16 @@ def measure_status_bar_cpu():
     # Keep the run loop alive in the idle case without introducing periodic work.
     keepalive = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(60, False, lambda _: None)
     samples = {}
-    # Benchmark animated rendering regardless of the runner's accessibility
-    # preference. Override only this module's preference lookup in this child
-    # process; retain the real workspace, status item, layers, and run loop.
-    workspace = Mock(wraps=NSWorkspace.sharedWorkspace())
-    workspace.accessibilityDisplayShouldReduceMotion.return_value = False
     try:
         for name, state in (
             ("idle", status_bar.STATE_IDLE),
             ("working", status_bar.STATE_WORKING),
             ("waiting for input", status_bar.STATE_ASK),
         ):
-            with redirect_stdout(sys.stderr), patch.object(status_bar, "NSWorkspace") as workspace_class:
-                workspace_class.sharedWorkspace.return_value = workspace
+            # Exercise animated icons regardless of the runner's accessibility
+            # preference. AppKit still creates and animates the real status item.
+            with patch.object(status_bar, "NSWorkspace") as workspace, redirect_stdout(sys.stderr):
+                workspace.sharedWorkspace.return_value.accessibilityDisplayShouldReduceMotion.return_value = False
                 controller.set_status(state)
             # Exclude the initial transition and measure sustained animation.
             run_loop.runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(2.0))

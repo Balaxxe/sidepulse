@@ -1,19 +1,28 @@
 from __future__ import annotations
 
 import shlex
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from .jetbrains import jetbrains_launch_for_project
+from .jetbrains import (
+    JETBRAINS_IDES,
+    JetBrainsIDE,
+    installed_app_paths_for_bundle_id,
+    jetbrains_launch_for_project,
+)
 from .junie_index import junie_session_project_dir
-from .models import AgentStatus
+from .models import AgentStatus, provider_label
+from .origin import valid_t3_link
 
 SESSION_OPEN_APP = "app"
 SESSION_OPEN_TERMINAL = "terminal"
 SESSION_OPEN_VSCODE = "vscode"
 SESSION_OPEN_JETBRAINS = "jetbrains"
+SESSION_OPEN_T3 = "t3code"
 SESSION_OPEN_CHOICES = (
+    SESSION_OPEN_T3,
     SESSION_OPEN_APP,
     SESSION_OPEN_TERMINAL,
     SESSION_OPEN_VSCODE,
@@ -27,7 +36,7 @@ SESSION_OPEN_VSCODE_SURFACES = ("vscode", "vs code", "visual studio code")
 @dataclass(frozen=True)
 class IdeOpenTarget:
     bundle_id: str
-    project_path: str
+    project_path: str | None
     app_path: str | None = None
     ide_name: str | None = None
 
@@ -55,7 +64,34 @@ def session_vscode_link(status: AgentStatus) -> str | None:
     )
 
 
+def vscode_url_available(url: str) -> bool:
+    if sys.platform != "darwin":
+        return True
+    from AppKit import NSWorkspace
+    from Foundation import NSURL
+
+    ns_url = NSURL.URLWithString_(url)
+    return (
+        ns_url is not None
+        and NSWorkspace.sharedWorkspace().URLForApplicationToOpenURL_(ns_url) is not None
+    )
+
+
+def jetbrains_terminal_ide(status: AgentStatus) -> JetBrainsIDE | None:
+    if not status.origin or " CLI in " not in status.origin:
+        return None
+    for ide in JETBRAINS_IDES:
+        if status.origin == ide.terminal_origin_label(status.provider):
+            return ide
+    return None
+
+
 def session_jetbrains_target(status: AgentStatus) -> IdeOpenTarget | None:
+    ide = jetbrains_terminal_ide(status)
+    if ide is not None:
+        if installed_app_paths_for_bundle_id(ide.bundle_id):
+            return IdeOpenTarget(ide.bundle_id, None, ide_name=ide.name)
+        return None
     project_dir = session_jetbrains_project_dir(status)
     if not project_dir:
         return None
@@ -90,8 +126,12 @@ def session_resume_command(status: AgentStatus) -> str | None:
         return f"cd {cwd} && claude --resume {session_id}"
     if provider == "grok":
         return f"cd {cwd} && grok --resume {session_id}"
+    if provider == "antigravity" and status.origin == "Antigravity CLI":
+        return f"cd {cwd} && agy --conversation {session_id}"
     if provider == "junie":
         return f"cd {cwd} && junie --session-id={session_id} --resume"
+    if provider == "opencode":
+        return f"cd {cwd} && opencode --session {session_id}"
     return None
 
 
@@ -116,8 +156,10 @@ def default_session_open_target(
 
 def preferred_session_open_actions(status: AgentStatus) -> tuple[str, ...]:
     origin = normalized_origin(status.origin)
+    if status.t3_link or is_t3_origin(status.origin):
+        return (SESSION_OPEN_T3, SESSION_OPEN_TERMINAL, SESSION_OPEN_APP, SESSION_OPEN_VSCODE)
     if origin:
-        if status.provider.lower() == "junie" and "jetbrains" in origin:
+        if jetbrains_terminal_ide(status) or (status.provider.lower() == "junie" and "jetbrains" in origin):
             return (SESSION_OPEN_JETBRAINS, SESSION_OPEN_TERMINAL, SESSION_OPEN_APP)
         if any(surface in origin for surface in SESSION_OPEN_VSCODE_SURFACES):
             return (SESSION_OPEN_VSCODE, SESSION_OPEN_APP, SESSION_OPEN_TERMINAL)
@@ -129,8 +171,19 @@ def preferred_session_open_actions(status: AgentStatus) -> tuple[str, ...]:
             return (SESSION_OPEN_APP, SESSION_OPEN_TERMINAL, SESSION_OPEN_VSCODE)
 
     if status.provider.lower() == "claude":
-        return (SESSION_OPEN_VSCODE, SESSION_OPEN_APP, SESSION_OPEN_TERMINAL)
+        return (SESSION_OPEN_VSCODE, SESSION_OPEN_TERMINAL, SESSION_OPEN_APP)
     return (SESSION_OPEN_APP, SESSION_OPEN_TERMINAL, SESSION_OPEN_VSCODE)
+
+
+def session_open_origin(status: AgentStatus) -> str | None:
+    if not is_t3_origin(status.origin) and session_open_target(status, SESSION_OPEN_T3):
+        return f"{provider_label(status.provider)} in T3 Code"
+    return status.origin
+
+
+def is_t3_origin(origin: str | None) -> bool:
+    label = normalized_origin(origin).split(" · ", 1)[0]
+    return label == "t3 code" or label.endswith(" in t3 code")
 
 
 def normalized_origin(origin: str | None) -> str:
@@ -141,12 +194,19 @@ def session_open_target(
     status: AgentStatus,
     action: str,
 ) -> SessionOpenTarget | None:
+    if status.is_remote_herdr:
+        return None
+    if action == SESSION_OPEN_T3:
+        link = valid_t3_link(status.t3_link)
+        return ("url", link) if link else None
     if action == SESSION_OPEN_APP:
+        if status.provider.lower() == "antigravity" and status.origin == "Antigravity App" and status.session_id:
+            return "antigravity", status.session_id
         url = session_deep_link(status)
         return ("url", url) if url else None
     if action == SESSION_OPEN_VSCODE:
         url = session_vscode_link(status)
-        return ("url", url) if url else None
+        return ("url", url) if url and vscode_url_available(url) else None
     if action == SESSION_OPEN_TERMINAL:
         command = session_resume_command(status)
         return ("terminal", command) if command else None
@@ -173,11 +233,15 @@ def session_open_action_label(
     status: AgentStatus, action: str, target: SessionOpenTarget | None = None
 ) -> str:
     provider = status.provider.lower()
+    if action == SESSION_OPEN_T3:
+        return "Open in T3 Code"
     if action == SESSION_OPEN_APP:
         if provider == "codex":
             return "Open in Codex"
         if provider == "claude":
             return "Open Claude App"
+        if provider == "antigravity":
+            return "Open in Antigravity"
         return "Open App"
     if action == SESSION_OPEN_VSCODE:
         return "Open in VS Code"
