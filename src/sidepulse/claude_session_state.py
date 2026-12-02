@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,10 +39,9 @@ def session_directories() -> tuple[Path, ...]:
 
 def process_matches(pid: int, proc_start: str) -> bool:
     """Bind registry evidence to the same live process, including PID reuse."""
-    if pid <= 0 or not proc_start.strip():
+    if sys.platform == 'win32' or pid <= 0 or not proc_start.strip():
         return False
     try:
-        os.kill(pid, 0)
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "lstart="],
             capture_output=True,
@@ -76,7 +76,7 @@ def read_metadata(path: Path) -> tuple[dict, os.stat_result] | None:
             return None
         data = json.loads(raw)
         return (data, after) if isinstance(data, dict) else None
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -91,12 +91,11 @@ def confirmed_idle_at(
     try:
         paths: list[Path] = []
         for directory in session_directories():
-            paths.extend(
-                path for path in directory.iterdir()
-                if re.fullmatch(r"[1-9][0-9]*\.json", path.name)
-            )
-            if len(paths) > MAX_SESSION_FILES:
-                return None
+            for path in directory.iterdir():
+                if re.fullmatch(r"[1-9][0-9]*\.json", path.name):
+                    paths.append(path)
+                    if len(paths) > MAX_SESSION_FILES:
+                        return None
         for path in paths:
             entry = read_metadata(path)
             if entry is None:

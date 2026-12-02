@@ -28,11 +28,48 @@ class ClaudeSessionIdleTests(unittest.TestCase):
             value = utc_start if kwargs["env"].get("TZ") == "UTC" else "Thu Oct  1 10:22:17 2026"
             return SimpleNamespace(returncode=0, stdout=value + "\n")
 
-        with patch("sidepulse.claude_session_state.os.kill"), patch(
+        with patch("sidepulse.claude_session_state.sys.platform", "darwin"), patch(
             "sidepulse.claude_session_state.subprocess.run", side_effect=process_start
         ), patch.dict(os.environ, {"TZ": "America/Phoenix"}):
             self.assertTrue(process_matches(123, utc_start))
             self.assertFalse(process_matches(123, "Wed Sep 30 17:22:17 2026"))
+
+    def test_windows_process_verification_never_signals_or_launches_a_process(self) -> None:
+        from sidepulse import claude_session_state as registry
+
+        with patch.object(registry.sys, "platform", "win32"), patch.object(
+            registry.os, "kill"
+        ) as signal, patch.object(registry.subprocess, "run") as run:
+            self.assertFalse(registry.process_matches(123, self.proc_start))
+        signal.assert_not_called()
+        run.assert_not_called()
+
+    def test_invalid_or_too_deep_registry_json_is_ignored(self) -> None:
+        from sidepulse import claude_session_state as registry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "123.json"
+            path.write_text("{")
+            self.assertIsNone(registry.read_metadata(path))
+            path.write_text("[]")
+            with patch.object(registry.json, "loads", side_effect=RecursionError):
+                self.assertIsNone(registry.read_metadata(path))
+
+    def test_registry_scan_stops_at_the_first_excess_candidate(self) -> None:
+        from sidepulse import claude_session_state as registry
+
+        def candidates():
+            yield Path("README.md")
+            for pid in range(1, registry.MAX_SESSION_FILES + 2):
+                yield Path(f"{pid}.json")
+            self.fail("Read directory entries beyond the registry candidate limit")
+
+        now = datetime.now(timezone.utc)
+        with patch.object(registry, "session_directories", return_value=(Path("sessions"),)), patch.object(
+            Path, "iterdir", return_value=candidates()
+        ), patch.object(registry, "read_metadata") as read:
+            self.assertIsNone(registry.confirmed_idle_at("session", after=now, now=now))
+        read.assert_not_called()
 
     def process_matches(self, result: bool = True):
         """Avoid process-table reads while keeping the metadata contract explicit."""
