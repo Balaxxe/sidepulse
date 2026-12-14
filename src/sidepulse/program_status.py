@@ -275,6 +275,8 @@ class ProgramState:
         self._events = OrderedDict()
         self._cursors = {}
         self._event_serial = time.time_ns() // 1000
+        from .codex_approvals import CodexApprovals
+        self.codex_approvals = CodexApprovals()
 
     def submit(
         self, report: dict, *, observed_at: int | None = None,
@@ -347,13 +349,27 @@ class ProgramState:
             if previous and '_waiting_tool' in previous and report.get('_finished_tool'):
                 # A parallel tool may return while the monitored call is still open.
                 ignored = ignored or report['_finished_tool'] != previous['_waiting_tool']
+            hold_question = False
             if previous is not None and previous['status']['state'] == 'blocked':
-                ignored = ignored or (
-                    guard_kind is not None and previous['status'].get('kind') == guard_kind
-                ) or (
-                    not suppressed and wait_cleared_at is not None
-                    and previous['updated_at'] > wait_cleared_at
-                )
+                kind = previous['status'].get('kind')
+                if kind == 'question':
+                    guard = report.get('_question_guard')
+                    old_context = previous.get('context', {})
+                    agent = update.get('context', {}).get('agent_id')
+                    same_owner = old_context.get('agent_id') == agent
+                    hold_question = guard_kind == 'question' or (
+                        isinstance(guard, dict)
+                        and ('tool' not in guard or old_context.get('tool_name') == guard['tool'])
+                        and (guard.get('release') is not True or (agent is not None and not same_owner))
+                    )
+                    # A hidden sibling can change its pending permission
+                    # without replacing the question or forwarding an event.
+                    if hold_question and (same_owner or suppressed or action not in {'wait', 'release'}):
+                        ignored = True
+                elif guard_kind is not None and guard_kind == kind:
+                    ignored = True
+                if not suppressed and wait_cleared_at is not None and previous['updated_at'] > wait_cleared_at:
+                    ignored = True
             if herdr_pane:
                 hook_scope = report.get('_hook_scope')
                 if isinstance(hook_scope, str) and hook_scope in self._suppressed:
@@ -366,6 +382,7 @@ class ProgramState:
                 sequence = report.get('seq', update['seq'])
                 if type(sequence) is not int or sequence != update['seq']:
                     raise StatusError('Sequence gap or duplicate; submit without seq locally')
+                self.codex_approvals.observe(report, update)
                 pending = dict(self._hook_permissions.get(key, {})) if previous is not None and action != 'end' else {}
                 if action in {'wait', 'release'} and update['status']['state'] != 'clear':
                     owner = update.get('context', {}).get('agent_id', '')
@@ -376,7 +393,7 @@ class ProgramState:
                         pending[owner] = update
                     if pending and update['status']['state'] in {'idle', 'working', 'done'}:
                         waiting = next(reversed(pending.values()))
-                        update = {**update, 'status': waiting['status'], 'context': waiting.get('context', {})}
+                        update = {**waiting, 'seq': update['seq'], 'updated_at': update['updated_at']}
                 if t3_scan and (previous is None or previous.get('_t3_scan')):
                     update['_t3_scan'] = True
                 wait = report.get('_tool_wait')
@@ -384,7 +401,9 @@ class ProgramState:
                     update['_waiting_tool'] = identifier(wait.get('call'), 'tool call')
                     update['_wait_deadline'] = time.monotonic() + integer(wait.get('seconds'), 'seconds', 1)
                     update['_wait_message'] = text(wait.get('message'), MAX_OUTBOUND_MESSAGE_BYTES, 'message')
-                self._apply_update('local', update)
+                if not hold_question:
+                    self._apply_update('local', update)
+                    self._revision += 1
                 if action in {'wait', 'release'} and update['status']['state'] != 'clear' and pending:
                     self._hook_permissions[key] = pending
                 elif previous is None or action in {'wait', 'release', 'end'} or update['status']['state'] == 'clear':
@@ -392,7 +411,6 @@ class ProgramState:
                 if suppressed and scope not in self._suppressed:
                     self._suppressed.add(scope)
                     self._clear_worker_panes(scope, update['updated_at'])
-                self._revision += 1
             ack = {'ok': True, 'seq': self._sequences.get(key, 0), 'revision': self._revision}
             if receipt:
                 self._receipts[receipt] = (request, ack)
